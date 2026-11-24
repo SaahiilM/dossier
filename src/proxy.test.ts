@@ -32,6 +32,13 @@ describe("proxy matcher", () => {
     }
   });
 
+  it("lets browsers fetch the root Home Screen manifest before sign-in", () => {
+    expect(matches("/manifest.webmanifest")).toBe(false);
+    expect(matches("/manifest.webmanifest?version=2")).toBe(false);
+    expect(matches("/applications/manifest.webmanifest")).toBe(true);
+    expect(matches("/manifest.webmanifest/private")).toBe(true);
+  });
+
   it("skips the health check, Next.js assets and public files", () => {
     for (const url of [
       "/api/health",

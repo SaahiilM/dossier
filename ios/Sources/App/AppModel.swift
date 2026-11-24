@@ -46,13 +46,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var isWelcomePresented = false
     @Published var selectedWorkspaceTab: WorkspaceTab = .applications
     @Published var errorMessage: String?
-    @Published var serverAddress: String
+    @Published private(set) var serverAddress: String
 
     private let tokenStore = SessionTokenStore()
     private let cacheStore = LocalCacheStore()
     let outboxStore = CaptureOutboxStore()
     private let sharedDefaults = UserDefaults(suiteName: CaptureOutboxStore.appGroupIdentifier)
     private let defaults = UserDefaults.standard
+    private var signInAttempt: UUID?
     private var profileBasicsRevision = 0
 
     init() {
@@ -74,12 +75,21 @@ final class AppModel: ObservableObject {
     }
 
     func signIn(password: String) async {
+        guard session == nil, !isSigningIn else { return }
+        let attempt = UUID()
+        signInAttempt = attempt
         errorMessage = nil
         isSigningIn = true
-        defer { isSigningIn = false }
+        defer {
+            if signInAttempt == attempt {
+                signInAttempt = nil
+                isSigningIn = false
+            }
+        }
         do {
             let client = try MobileAPIClient(serverAddress: serverAddress)
             let response = try await client.login(password: password, deviceName: UIDevice.current.localizedModel)
+            guard signInAttempt == attempt else { return }
             guard !response.accessToken.isEmpty, response.expiresAt > Date() else {
                 throw MobileAPIError.invalidResponse
             }
@@ -91,6 +101,7 @@ final class AppModel: ObservableObject {
             restoreCache(for: newSession)
             presentWelcomeIfNeeded()
         } catch {
+            guard signInAttempt == attempt else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -123,7 +134,7 @@ final class AppModel: ObservableObject {
         setupStatusLoadState = .loading
         do {
             let result = try await MobileAPIClient(serverAddress: serverAddress).setupStatus(token: session.accessToken)
-            guard self.session?.accessToken == session.accessToken else { return }
+            guard isCurrent(session) else { return }
             if let result {
                 setupStatus = result
                 setupStatusLoadState = .available
@@ -132,11 +143,11 @@ final class AppModel: ObservableObject {
                 setupStatusLoadState = .unsupported
             }
         } catch {
-            guard self.session?.accessToken == session.accessToken else { return }
+            guard isCurrent(session) else { return }
             setupStatus = nil
             setupStatusLoadState = .unavailable
             if let apiError = error as? MobileAPIError, apiError.statusCode == 401 {
-                await handle(error)
+                handle(error, for: session)
             }
         }
     }
@@ -147,25 +158,12 @@ final class AppModel: ObservableObject {
             let client = try MobileAPIClient(serverAddress: serverAddress)
             try await client.logout(token: session.accessToken)
         } catch {
+            guard isCurrent(session) else { return }
             // Local sign-out still removes the credential. Explain that server revocation failed.
             errorMessage = "This device is signed out. The server could not confirm session revocation: \(error.localizedDescription)"
         }
-        cacheStore.clear(serverAddress: serverAddress, token: session.accessToken)
-        tokenStore.clear()
-        self.session = nil
-        applications = []
-        profile = nil
-        profileBasicsRevision += 1
-        profileBasics = nil
-        profileReadyOverride = nil
-        setupStatus = nil
-        setupStatusLoadState = .notChecked
-        applicationsSavedAt = nil
-        profileSavedAt = nil
-        serverCaptures = []
-        capturesSavedAt = nil
-        nextCursor = nil
-        nextCaptureCursor = nil
+        guard isCurrent(session) else { return }
+        clearSession(session)
         reloadOutbox()
     }
 
@@ -174,23 +172,10 @@ final class AppModel: ObservableObject {
         do { _ = try MobileAPIClient(serverAddress: cleaned) }
         catch { errorMessage = error.localizedDescription; return }
         guard cleaned != serverAddress else { return }
+        signInAttempt = nil
+        isSigningIn = false
         if let session {
-            cacheStore.clear(serverAddress: serverAddress, token: session.accessToken)
-            tokenStore.clear()
-            self.session = nil
-            applications = []
-            profile = nil
-            profileBasicsRevision += 1
-            profileBasics = nil
-            profileReadyOverride = nil
-            setupStatus = nil
-            setupStatusLoadState = .notChecked
-            applicationsSavedAt = nil
-            profileSavedAt = nil
-            serverCaptures = []
-            capturesSavedAt = nil
-            nextCursor = nil
-            nextCaptureCursor = nil
+            clearSession(session)
             errorMessage = "Server address changed. Sign in again to continue."
         }
         serverAddress = cleaned
@@ -208,62 +193,66 @@ final class AppModel: ObservableObject {
     func refreshApplications() async {
         guard let session else { return }
         isLoading = applications.isEmpty
-        defer { isLoading = false }
+        defer { if isCurrent(session) { isLoading = false } }
         do {
             let page = try await MobileAPIClient(serverAddress: serverAddress).applications(cursor: nil, token: session.accessToken)
+            guard isCurrent(session) else { return }
             applications = page.items
             nextCursor = page.nextCursor
             applicationsSavedAt = Date()
             cacheStore.saveApplications(applications, serverAddress: serverAddress, token: session.accessToken)
         } catch {
-            await handle(error)
+            handle(error, for: session)
         }
     }
 
     func loadMoreApplications() async {
         guard let session, let cursor = nextCursor, !isLoadingMore else { return }
         isLoadingMore = true
-        defer { isLoadingMore = false }
+        defer { if isCurrent(session) { isLoadingMore = false } }
         do {
             let page = try await MobileAPIClient(serverAddress: serverAddress).applications(cursor: cursor, token: session.accessToken)
+            guard isCurrent(session) else { return }
             let known = Set(applications.map(\.id))
             applications += page.items.filter { !known.contains($0.id) }
             nextCursor = page.nextCursor
             applicationsSavedAt = Date()
             cacheStore.saveApplications(applications, serverAddress: serverAddress, token: session.accessToken)
         } catch {
-            await handle(error)
+            handle(error, for: session)
         }
     }
 
     func refreshCaptures() async {
         guard let session else { return }
         isLoadingCaptures = serverCaptures.isEmpty
-        defer { isLoadingCaptures = false }
+        defer { if isCurrent(session) { isLoadingCaptures = false } }
         do {
             let page = try await MobileAPIClient(serverAddress: serverAddress).captures(cursor: nil, token: session.accessToken)
+            guard isCurrent(session) else { return }
             serverCaptures = page.items
             nextCaptureCursor = page.nextCursor
             capturesSavedAt = Date()
             cacheStore.saveCaptures(serverCaptures, serverAddress: serverAddress, token: session.accessToken)
         } catch {
-            await handle(error)
+            handle(error, for: session)
         }
     }
 
     func loadMoreCaptures() async {
         guard let session, let cursor = nextCaptureCursor, !isLoadingMoreCaptures else { return }
         isLoadingMoreCaptures = true
-        defer { isLoadingMoreCaptures = false }
+        defer { if isCurrent(session) { isLoadingMoreCaptures = false } }
         do {
             let page = try await MobileAPIClient(serverAddress: serverAddress).captures(cursor: cursor, token: session.accessToken)
+            guard isCurrent(session) else { return }
             let known = Set(serverCaptures.map(\.id))
             serverCaptures += page.items.filter { !known.contains($0.id) }
             nextCaptureCursor = page.nextCursor
             capturesSavedAt = Date()
             cacheStore.saveCaptures(serverCaptures, serverAddress: serverAddress, token: session.accessToken)
         } catch {
-            await handle(error)
+            handle(error, for: session)
         }
     }
 
@@ -271,10 +260,10 @@ final class AppModel: ObservableObject {
         guard let session else { return }
         let basicsRevisionAtStart = profileBasicsRevision
         isRefreshingProfile = true
-        defer { isRefreshingProfile = false }
+        defer { if isCurrent(session) { isRefreshingProfile = false } }
         do {
             let fetchedProfile = try await MobileAPIClient(serverAddress: serverAddress).profile(token: session.accessToken)
-            guard self.session?.accessToken == session.accessToken else { return }
+            guard isCurrent(session) else { return }
             var currentProfile = fetchedProfile
             if basicsRevisionAtStart == profileBasicsRevision {
                 let basics = MobileProfileBasics(profile: fetchedProfile)
@@ -288,7 +277,7 @@ final class AppModel: ObservableObject {
             profileSavedAt = Date()
             cacheStore.saveProfile(currentProfile, serverAddress: serverAddress, token: session.accessToken)
         } catch {
-            await handle(error)
+            handle(error, for: session)
         }
     }
 
@@ -296,15 +285,14 @@ final class AppModel: ObservableObject {
         guard let session else { throw MobileAPIError.missingSession }
         do {
             let basics = try await MobileAPIClient(serverAddress: serverAddress).profileBasics(token: session.accessToken)
-            guard self.session?.accessToken == session.accessToken else { throw MobileAPIError.missingSession }
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             profileBasicsRevision += 1
             profileBasics = basics
             profileReadyOverride = !basics.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             updateCachedProfileBasics(basics, session: session)
             return basics
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
@@ -314,7 +302,7 @@ final class AppModel: ObservableObject {
         guard !patch.isEmpty else { return baseline }
         do {
             let basics = try await MobileAPIClient(serverAddress: serverAddress).updateProfileBasics(patch, token: session.accessToken)
-            guard self.session?.accessToken == session.accessToken else { throw MobileAPIError.missingSession }
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             profileBasicsRevision += 1
             profileBasics = basics
             profileReadyOverride = !basics.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -328,16 +316,17 @@ final class AppModel: ObservableObject {
             updateCachedProfileBasics(basics, session: session)
             return basics
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
     func refreshApplicationDetail(id: String) async -> ApplicationRecord? {
+        guard let session else { return nil }
         do {
-            return try await fetchApplicationDetail(id: id)
+            let record = try await fetchApplicationDetail(id: id)
+            return isCurrent(session) ? record : nil
         } catch {
-            await handle(error)
+            handle(error, for: session)
             return nil
         }
     }
@@ -346,11 +335,11 @@ final class AppModel: ObservableObject {
         guard let session else { throw MobileAPIError.missingSession }
         do {
             let record = try await MobileAPIClient(serverAddress: serverAddress).application(id: id, token: session.accessToken)
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             upsertApplication(record)
             return record
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
@@ -363,11 +352,11 @@ final class AppModel: ObservableObject {
                 status: status,
                 token: session.accessToken
             )
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             upsertApplication(record)
             return record
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
@@ -375,11 +364,11 @@ final class AppModel: ObservableObject {
         guard let session else { throw MobileAPIError.missingSession }
         do {
             let note = try await MobileAPIClient(serverAddress: serverAddress).createApplicationNote(id: id, body: body, token: session.accessToken)
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             upsertApplicationNote(note, applicationID: id)
             return note
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
@@ -393,11 +382,11 @@ final class AppModel: ObservableObject {
                 expectedUpdatedAt: expectedUpdatedAt,
                 token: session.accessToken
             )
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             upsertApplicationNote(note, applicationID: id)
             return note
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
@@ -410,35 +399,38 @@ final class AppModel: ObservableObject {
                 expectedUpdatedAt: expectedUpdatedAt,
                 token: session.accessToken
             )
+            guard isCurrent(session) else { throw MobileAPIError.missingSession }
             if let index = applications.firstIndex(where: { $0.id == id }) {
                 applications[index].notes.removeAll { $0.id == noteID }
                 applicationsSavedAt = Date()
                 cacheStore.saveApplications(applications, serverAddress: serverAddress, token: session.accessToken)
             }
         } catch let error as MobileAPIError where error.statusCode == 401 {
-            await expireSession()
-            throw MobileAPIError.expiredSession
+            throw expireSessionIfCurrent(session)
         }
     }
 
     func syncPendingCaptures() async {
         guard let session, !isSyncingCaptures else { return }
         isSyncingCaptures = true
-        defer { isSyncingCaptures = false }
+        defer { if isCurrent(session) { isSyncingCaptures = false } }
         let items = outboxStore.retryable(serverAddress: serverAddress)
         var didUpload = false
         for item in items {
             outboxStore.markUploading(item.id)
             do {
                 let result = try await MobileAPIClient(serverAddress: serverAddress).createCapture(item.payload, token: session.accessToken)
+                guard isCurrent(session) else { return }
                 outboxStore.markSavedToDossier(item.id, capture: result)
                 upsertServerCapture(result)
                 didUpload = true
             } catch let error as MobileAPIError where error.statusCode == 401 {
+                guard isCurrent(session) else { return }
                 outboxStore.markNeedsSignIn(item.id, reason: "Sign in again to upload this saved capture.")
-                await expireSession()
+                clearSession(session)
                 return
             } catch {
+                guard isCurrent(session) else { return }
                 outboxStore.markRetryNeeded(item.id, reason: error.localizedDescription)
             }
         }
@@ -536,20 +528,37 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func handle(_ error: Error) async {
+    private func isCurrent(_ requestSession: StoredSession) -> Bool {
+        session?.accessToken == requestSession.accessToken
+    }
+
+    private func handle(_ error: Error, for session: StoredSession) {
+        guard isCurrent(session) else { return }
         if let apiError = error as? MobileAPIError, apiError.statusCode == 401 {
-            await expireSession()
-            errorMessage = MobileAPIError.expiredSession.localizedDescription
+            _ = expireSessionIfCurrent(session)
         } else {
             errorMessage = error.localizedDescription
         }
     }
 
-    private func expireSession() async {
-        guard let session else { return }
+    private func expireSessionIfCurrent(_ session: StoredSession) -> MobileAPIError {
+        guard isCurrent(session) else { return .missingSession }
+        clearSession(session)
+        errorMessage = MobileAPIError.expiredSession.localizedDescription
+        return .expiredSession
+    }
+
+    private func clearSession(_ session: StoredSession) {
         cacheStore.clear(serverAddress: serverAddress, token: session.accessToken)
         tokenStore.clear()
         self.session = nil
+        isWelcomePresented = false
+        isLoading = false
+        isLoadingMore = false
+        isLoadingCaptures = false
+        isLoadingMoreCaptures = false
+        isRefreshingProfile = false
+        isSyncingCaptures = false
         applications = []
         profile = nil
         profileBasicsRevision += 1

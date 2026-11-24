@@ -8,6 +8,10 @@ See the [versioning rules](README.md#releases-and-versioning).
 
 ## Personal release notes
 
+- Keep server settings and sign-out accessible when the profile cannot load.
+- Ignore late workspace responses after switching servers or signing out.
+- Keep duplicate capture detection local to the selected server and cancel
+  pending PDF downloads when leaving the reader.
 - Fix the blank action in the Settings toolbar and put a labeled Edit profile
   basics button under Your profile. Use a book icon for the setup guide.
 

@@ -76,7 +76,7 @@ final class CaptureOutboxStore {
         let key = Self.dedupeKey(url: cleanURL, text: cleanText, note: cleanNote)
         try execute("BEGIN IMMEDIATE TRANSACTION", database)
         defer { try? execute("COMMIT", database) }
-        if let existing = try findDuplicate(key: key, newerThan: now.addingTimeInterval(-86_400), database: database) {
+        if let existing = try findDuplicate(key: key, serverAddress: serverAddress, newerThan: now.addingTimeInterval(-86_400), database: database) {
             return existing
         }
         let item = CaptureOutboxItem(
@@ -171,12 +171,13 @@ final class CaptureOutboxStore {
         guard sqlite3_step(statement) == SQLITE_DONE else { throw databaseError(database) }
     }
 
-    private func findDuplicate(key: String, newerThan date: Date, database: OpaquePointer) throws -> CaptureOutboxItem? {
+    private func findDuplicate(key: String, serverAddress: String, newerThan date: Date, database: OpaquePointer) throws -> CaptureOutboxItem? {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "SELECT request_id,url,text,note,created_at,server_address,state,capture_id,server_state,last_error FROM captures WHERE dedupe_key = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1", -1, &statement, nil) == SQLITE_OK else { throw databaseError(database) }
+        guard sqlite3_prepare_v2(database, "SELECT request_id,url,text,note,created_at,server_address,state,capture_id,server_state,last_error FROM captures WHERE dedupe_key = ? AND server_address = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1", -1, &statement, nil) == SQLITE_OK else { throw databaseError(database) }
         defer { sqlite3_finalize(statement) }
         bind(key, to: 1, in: statement)
-        sqlite3_bind_double(statement, 2, date.timeIntervalSince1970)
+        bind(serverAddress, to: 2, in: statement)
+        sqlite3_bind_double(statement, 3, date.timeIntervalSince1970)
         guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
         return item(from: statement)
     }

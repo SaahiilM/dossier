@@ -9,45 +9,42 @@ struct ProfileView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if let profile = model.profile {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            if let savedAt = model.profileSavedAt, Date().timeIntervalSince(savedAt) > 300 {
-                                StaleDataBanner(savedAt: savedAt)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let profile = model.profile {
+                        if let savedAt = model.profileSavedAt, Date().timeIntervalSince(savedAt) > 300 {
+                            StaleDataBanner(savedAt: savedAt)
+                        }
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text("Your profile")
+                                .font(.system(.title2, design: .serif).weight(.semibold))
+                                .foregroundStyle(DossierPalette.ink)
+                                .accessibilityAddTraits(.isHeader)
+                            Button {
+                                isProfileBasicsPresented = true
+                            } label: {
+                                Label("Edit profile basics", systemImage: "square.and.pencil")
                             }
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text("Your profile")
-                                    .font(.system(.title2, design: .serif).weight(.semibold))
-                                    .foregroundStyle(DossierPalette.ink)
-                                    .accessibilityAddTraits(.isHeader)
-                                Button {
-                                    isProfileBasicsPresented = true
-                                } label: {
-                                    Label("Edit profile basics", systemImage: "square.and.pencil")
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                            VStack(alignment: .leading, spacing: 12) {
-                                ProfileValueView(label: nil, value: profile)
-                            }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(DossierPalette.paper, in: RoundedRectangle(cornerRadius: 18))
-                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(DossierPalette.ink.opacity(0.07)))
-
-                            serverSettings
-                            signOutButton
+                            .buttonStyle(.bordered)
+                        }
+                        VStack(alignment: .leading, spacing: 12) {
+                            ProfileValueView(label: nil, value: profile)
                         }
                         .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DossierPalette.paper, in: RoundedRectangle(cornerRadius: 18))
+                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(DossierPalette.ink.opacity(0.07)))
+                    } else if model.isRefreshingProfile {
+                        ProgressView("Loading profile…").frame(maxWidth: .infinity)
+                    } else {
+                        EmptyStateView(symbol: "person.text.rectangle", title: "Profile unavailable", message: "Pull down to retry loading your profile from Dossier.")
                     }
-                    .refreshable { await model.refreshProfile() }
-                } else if model.isRefreshingProfile {
-                    ProgressView("Loading profile…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    EmptyStateView(symbol: "person.text.rectangle", title: "Profile unavailable", message: "Pull to retry loading your profile from Dossier.")
+                    serverSettings
+                    signOutButton
                 }
+                .padding(16)
             }
+            .refreshable { await model.refreshProfile() }
             .background(DossierPalette.canvas)
             .navigationTitle("Settings")
             .toolbar {

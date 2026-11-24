@@ -116,11 +116,11 @@ struct ApplicationDocumentsSection: View {
         do {
             let response = try await MobileAPIClient(serverAddress: model.serverAddress)
                 .applicationDocuments(id: applicationID, token: token)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, model.session?.accessToken == token else { return }
             documents = response.documents.available
             loadState = .loaded
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, model.session?.accessToken == token else { return }
             documents = []
             if (error as? MobileAPIError)?.statusCode == 404 {
                 // The collection route was added after the original mobile API. A 404
@@ -139,7 +139,7 @@ private struct SavedDocumentReader: View {
     let applicationID: String
     let document: MobileSavedDocument
 
-    @State private var isFetchingPDF = false
+    @State private var downloadTask: Task<Void, Never>?
     @State private var pdfError: String?
     @State private var pdfPresentation: PDFPresentation?
     @State private var activePDFFile: TemporaryDocumentPDF?
@@ -204,22 +204,22 @@ private struct SavedDocumentReader: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 12) {
-                            Button { Task { await fetchPDF(for: .preview) } } label: {
+                            Button { startDownload(for: .preview) } label: {
                                 Label("Preview PDF", systemImage: "doc.text.magnifyingglass")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(DossierPalette.ink)
-                            .disabled(isFetchingPDF)
+                            .disabled(downloadTask != nil)
 
-                            Button { Task { await fetchPDF(for: .share) } } label: {
+                            Button { startDownload(for: .share) } label: {
                                 Label("Share PDF", systemImage: "square.and.arrow.up")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                            .disabled(isFetchingPDF)
+                            .disabled(downloadTask != nil)
                         }
-                        if isFetchingPDF {
+                        if downloadTask != nil {
                             ProgressView("Preparing PDF…")
                                 .font(.footnote)
                                 .foregroundStyle(DossierPalette.muted)
@@ -256,22 +256,31 @@ private struct SavedDocumentReader: View {
                     .ignoresSafeArea()
             }
         }
-        .onDisappear(perform: removeActivePDF)
+        .onDisappear {
+            downloadTask?.cancel()
+            removeActivePDF()
+        }
+    }
+
+    private func startDownload(for action: PDFAction) {
+        guard downloadTask == nil else { return }
+        downloadTask = Task {
+            await fetchPDF(for: action)
+            downloadTask = nil
+        }
     }
 
     @MainActor
     private func fetchPDF(for action: PDFAction) async {
-        guard !isFetchingPDF else { return }
         guard let token = model.session?.accessToken else {
             pdfError = "Sign in to preview or share this PDF."
             return
         }
-        isFetchingPDF = true
         pdfError = nil
-        defer { isFetchingPDF = false }
         do {
             let response = try await MobileAPIClient(serverAddress: model.serverAddress)
                 .documentPDF(applicationID: applicationID, kind: document.kind, token: token)
+            guard !Task.isCancelled, model.session?.accessToken == token else { return }
             let file = try PrivateDocumentFileStore.create(response, kind: document.kind)
             activePDFFile = file
             switch action {
@@ -279,6 +288,7 @@ private struct SavedDocumentReader: View {
             case .share: pdfPresentation = .share(file)
             }
         } catch {
+            guard !Task.isCancelled, model.session?.accessToken == token else { return }
             if (error as? MobileAPIError)?.statusCode == 404 {
                 pdfError = "PDF preview is not available from this Dossier server yet. You can still read the saved text above."
             } else {
